@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Launch and message interactive agents in local Rex panes."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+from clients import identify, launch_args, profiles
+from native_delivery import try_native
+
+
+def rex(*args, data=None, timeout=15):
+    proc = subprocess.run(['rex', *args], input=json.dumps(data) if data is not None else None,
+                          stdin=subprocess.DEVNULL if data is None else None,
+                          capture_output=True, text=True, timeout=timeout)
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.strip() or f'rex {args[0]} exited {proc.returncode}')
+    return proc.stdout
+
+
+def rex_json(*args, timeout=15):
+    return json.loads(rex(*args, timeout=timeout))
+
+
+def block_id(value):
+    if not value or not re.fullmatch(r'block:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value):
+        raise ValueError('a full Rex block ID is required; use list to find the agent')
+    return value
+
+
+def block_call(block, method):
+    return rex_json('block', 'call', '-s', block, '-b', block, method)
+
+
+def foreground(block):
+    return block_call(block, 'process').get('foreground') or {}
+
+
+def list_agents(clients, selected, host_id=None, current_block=None):
+    sessions = ([rex_json('session', 'inspect', selected, '--json')] if selected
+                else (rex_json('ls', '--json').get('sessions') or []))
+
+    def fetch_blocks(session):
+        sid = session['session_id']
+        try:
+            return rex_json('block', 'ls', '-s', sid, '--json').get('blocks') or []
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            if selected:
+                raise
+            print(f'{sid}: {error}', file=sys.stderr)
+            return []
+
+    def fetch_foreground(bid):
+        try:
+            return foreground(bid)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            # A pane may close between enumeration and inspection.
+            print(f'{bid}: {error}', file=sys.stderr)
+            return {}
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        session_blocks = list(pool.map(fetch_blocks, sessions))
+        candidates = []
+        for session, blocks in zip(sessions, session_blocks):
+            for block in blocks:
+                if block.get('creator_name') != 'com.superlogical.terminal':
+                    continue
+                if host_id and block.get('host_id') and block.get('host_id') != host_id:
+                    continue
+                candidates.append((session, block))
+        foregrounds = list(pool.map(fetch_foreground, [block['block_id'] for _, block in candidates]))
+
+    agents = []
+    for (session, block), fg in zip(candidates, foregrounds):
+        bid = block['block_id']
+        client = identify(fg, clients)
+        if client:
+            agents.append(dict(
+                block_id=bid,
+                session_id=session['session_id'],
+                session=session.get('label'),
+                label=block.get('label'),
+                client=client,
+                cwd=fg.get('cwd'),
+                self=(bid == current_block),
+            ))
+    return agents
+
+
+def envelope(source, body, kind):
+    normalized = body.replace('\r\n', '\n')
+    if not normalized.strip() or re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', normalized):
+        raise ValueError('message must contain text and may include tabs and newlines, but no terminal controls')
+    command = shlex.join([str(Path(__file__).resolve()), 'send', source])
+    if kind == 'task':
+        header = f"[Rex task from {source}. Send your result when done using {command} 'your reply' or {command} - via stdin.]"
+    else:
+        header = (f"[Rex message from {source}. Reply only if needed using {command} 'your reply' or "
+                  f"{command} - via stdin; do not reply just to acknowledge.]")
+    return f'{header}\n{normalized}'
+
+
+def _lock_directory():
+    uid = os.getuid()
+    override = os.environ.get('REX_LEBANG_LOCK_DIR')
+    if override:
+        candidates = [Path(override)]
+    else:
+        candidates = []
+        if sys.platform == 'linux' and os.environ.get('XDG_RUNTIME_DIR'):
+            xdg = Path(os.environ['XDG_RUNTIME_DIR'])
+            try:
+                info = xdg.lstat()
+                if stat.S_ISDIR(info.st_mode) and info.st_uid == uid and info.st_mode & 0o077 == 0:
+                    candidates.append(xdg / 'rex-lebang')
+            except OSError:
+                pass
+        candidates.append(Path('/tmp') / f'rex-lebang-{uid}')
+        fallback = Path(tempfile.gettempdir()) / f'rex-lebang-{uid}'
+        if fallback not in candidates:
+            candidates.append(fallback)
+    last_error = None
+    for directory in candidates:
+        try:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+                raise RuntimeError(f'expected a private lock directory at {directory}')
+            return directory
+        except PermissionError as exc:
+            last_error = exc
+    raise last_error
+
+
+@contextmanager
+def send_lock(block, timeout=30):
+    directory = _lock_directory()
+    deadline = time.monotonic() + timeout
+    with (directory / block).open('a') as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'{block}: timed out waiting for another send to finish') from None
+                time.sleep(0.05)
+        yield
+
+
+def _check_program_status(target, pid, fg_name):
+    status = block_call(target, 'program_status').get('records') or []
+    for record in status:
+        owner = record.get('owner') or {}
+        if (owner.get('pid') == pid
+                and (not fg_name or not owner.get('name') or owner.get('name') == fg_name)
+                and record.get('state') in ('blocked', 'error')):
+            raise RuntimeError(f'{target}: agent reports a prompt requiring attention; inspect the pane before sending')
+
+
+def deliver(clients, source, target, text, location=None):
+    if target == source:
+        raise ValueError('choose another pane; the target is the sending pane')
+    with send_lock(target):
+        target_local = False
+        if location and location.get('host_id'):
+            info = rex_json('block', 'inspect', '-s', target, target, '--json').get('block') or {}
+            if info.get('block_id') != target or info.get('host_id') != location['host_id']:
+                raise ValueError(f'{target}: target pane is not on this local Rex host')
+            target_local = True
+        fg = foreground(target)
+        client = identify(fg, clients)
+        if not client:
+            raise ValueError(f'{target}: foreground process is not a recognized agent')
+        pid = fg['pid']
+        fg_name = fg.get('name')
+        transport = try_native(client, target, pid, source, text, rex_json,
+                               location=location, target_fg=fg, target_local=target_local)
+        if not transport:
+            _check_program_status(target, pid, fg_name)
+            mode = block_call(target, 'input_mode')
+            if mode.get('canonical') is not False:
+                raise RuntimeError(f'{target}: agent is not accepting interactive terminal input yet')
+            modes = block_call(target, 'modes').get('modes') or []
+            if not any(m.get('name') in ('bracketed_paste', 'kitty_paste_events') and m.get('set') for m in modes):
+                raise RuntimeError(f'{target}: client has no paste mode enabled for safe terminal delivery')
+
+            def verify(check_status=False):
+                current = foreground(target)
+                if current.get('pid') != pid or identify(current, clients) != client:
+                    raise RuntimeError(f'{target}: foreground agent changed; inspect the pane before retrying')
+                if check_status:
+                    _check_program_status(target, pid, fg_name)
+
+            verify(check_status=False)
+            rex('api', 'call', '-s', target, 'block.event', '-', data={
+                'block_id': target, 'event': {'type': 'paste', 'payload': {'text': text}},
+            })
+            verify(check_status=True)
+            rex('send-key', '-s', target, '-b', target, 'enter')
+            transport = 'terminal'
+    return dict(block_id=target, client=client, transport=transport)
+
+
+def main():
+    clients = profiles()
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest='command', required=True)
+    ls = subs.add_parser('list', help='discover running agent panes on this Rex host')
+    ls.add_argument('--session', help='limit discovery to a Rex session ID or label')
+    start = subs.add_parser('start', help='split a pane and launch an interactive agent')
+    start.add_argument('client', choices=sorted(clients))
+    start.add_argument('--model', help='model ID understood by the selected client')
+    start.add_argument('--effort', help='native thinking level or model variant')
+    start.add_argument('--task', help='initial assignment, or - for stdin')
+    start.add_argument('--anchor', help='split beside this full block ID (default: sending pane)')
+    start.add_argument('--cwd', default=os.getcwd(), help='working directory (default: current directory)')
+    start.add_argument('--label', help='new pane label (default: client name)')
+    start.add_argument('--split', choices=('right', 'left', 'above', 'below'), default='right')
+    send = subs.add_parser('send', help='submit a message to an existing agent pane')
+    send.add_argument('block', help='full target block ID from list or start')
+    send.add_argument('message', help='message text, or - for stdin')
+    args = parser.parse_args()
+    location = rex_json('whoami', '--json')
+    if (location.get('principal') or {}).get('transport') != 'unix':
+        raise ValueError('connect to your local Rex Unix socket')
+    if args.command == 'list':
+        return list_agents(
+            clients,
+            args.session,
+            host_id=location.get('host_id'),
+            current_block=location.get('block_id') or os.environ.get('REX_BLOCK'),
+        )
+    if args.command == 'send':
+        source = block_id(os.environ.get('REX_BLOCK'))
+        if location.get('block_id') != source:
+            raise ValueError('Rex cannot identify the sending pane from REX_BLOCK')
+        body = sys.stdin.read() if args.message == '-' else args.message
+        return deliver(clients, source, block_id(args.block), envelope(source, body, 'message'), location=location)
+    task = sys.stdin.read() if args.task == '-' else args.task
+    source = None
+    if task is not None or not args.anchor:
+        source = block_id(os.environ.get('REX_BLOCK'))
+        if location.get('block_id') != source:
+            raise ValueError('Rex cannot identify the sending pane from REX_BLOCK')
+    prompt = envelope(source, task, 'task') if task is not None else None
+    command = launch_args(args.client, clients, args.model, args.effort, prompt)
+    anchor = block_id(args.anchor) if args.anchor else source
+    cwd = Path(args.cwd).resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError(f'{cwd} is not a directory')
+    created = rex_json('split', '-s', anchor, '-b', anchor, '--split', args.split, '--shell=none',
+                       '--focus=false', '--label', args.label or args.client, '-c', str(cwd), '--json', '--', *command)
+    block_ids = created.get('block_ids') or []
+    if not block_ids:
+        raise RuntimeError('Rex split did not return a block ID')
+    return dict(block_id=block_ids[0], client=args.client)
+
+
+if __name__ == '__main__':
+    try:
+        print(json.dumps(main(), ensure_ascii=False, indent=2))
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        sys.exit(f'rex-lebang: {error}')
